@@ -4,6 +4,9 @@
 # Basics
 We start with the most basic variables and functions.
 
+# todo: String vs str
+https://blog.thoughtram.io/string-vs-str-in-rust/
+
 ## Variable and Constant
 Variables are introduced with the 'let' keyword. They are immutable by default (though they can be made mutable):
 ```rust
@@ -187,8 +190,17 @@ fn main() { // main stack frame created. Space reserved for 'age' and 'mosha' va
 ```
 
 ## Variables in memory
-Every time a function is entered, the program stack is extended with uninitialized memory. The compiler is able to calculate the size of t
-A variable owns a slot within the local stack frame
+Every time a function is entered, the program stack is extended with uninitialized memory. The compiler is able to calculate the size of this new local stack because it can see all the  variable declations within function scope. This includes function parameters, return values as well as local variables. Types with known size include simple types (char, i32, u8), structures and enums. What about unknown size variables such as a file loaded into memory from disk while the program is running? Unknown size items are loaded into heap memory as and when required. But the 'pointer' to that memory will still live on the stack. 
+
+So a variable labels a slot within the local stack frame. The slot is uninitialized when first allocated and initialized when the variable definition is encountered.
+
+## Value reassignment
+Think of a value bound to a variable. The value can be reassigned in three circumstances to a different variable.
+
+Explicitly reassigning the value to another variable, reassigning a call site argument to a function parameter, reassigning a function return value to the call site. Language conniseurs like to discuss pass-by-value, pass-by-reference and all it's finery. However, for now, we will treat everything as 'stack-based pass-by-value' because this only applies to items on the stack not the heap (i.e. shallow copying). 'pass-by-value' means a value is always copied when bound to a new variable. The question is then 'what is being copied?'. This could be the actual value, a 'smart pointer' or a reference to one of those two (which is technially pass-by-reference). Any value that implements the 'Copy' trait is always copied when it reassigned to another variable. A smart pointer is also copied but not the underlying heap data. To explicitly deep copy the smart pointer must implement the 'Clone' trait. A reference is a pointer to a smart pointer. Why do we need these? It's to do with ownership and scope.
+
+When a smart pointer is first defined that variable is the owner. However, when the owner smart pointer goes out of scope it will drop the heap storage. Except if the smart pointer was copied to another variable. In that case, ownership is transferred to the new variable and the heap storage lives only until that smart pointer goes out of scope (or its copied to a third variable etc.). Ownership avoids double-free when a smart pointer is copied to a new variable because the compiler ensures the original smart pointer cannot be used anymore.
+
 
 ## Allocators in Rust
 See [Building an allocator for a Rust OS](https://os.phil-opp.com/allocator-designs/)
@@ -197,7 +209,7 @@ An Allocator is an inteface to heap memory. When your code creates an object, it
 
 
 # Quick peek at the current memory model (ver 1.58 as of this writing)
-Bear in mind Rust (quite deliberately) has no stable internal calling convention or ABI defined https://github.com/rust-lang/rfcs/issues/600
+Bear in mind Rust (quite deliberately) has no stable internal calling convention or ABI defined https://github.com/rust-lang/rfcs/issues/600. There are some [interesting notes here](https://speice.io/2019/02/stacking-up.html).
 
 We're using [the wonderful](https://godbolt.org/), rustc 1.58 with compiler optimizations turned off '--codegen opt-level=0'. Keep reminding yourself that optimizations can start inlining function calls and other wonders.
 
@@ -255,4 +267,86 @@ example::aging:
   mov esi, 28
   call rax
   ud2
+```
+
+# Lifetimes
+Consider this function declaration which returns a reference to a slice:
+```rust,ignore
+fn foo(x: &str, y: &str) -> &str;
+```
+As it stands, from the calling scope there are three referents involved: the object pointed to by x, the object pointed to by y and the object pointed to by the return value. 
+```rust,ignore
+// First referent
+let x: &str = "abc";
+// Second referent
+let y: &str = "xyz";
+// A new referent?
+let z: &str = foo(x, y);
+```
+But when a function returns a reference, Rust knows it can only refer to one of the first two referents. That's because a returned reference cannot point to a local object because those are dropped at the end of the function (a reference does not take ownership of any object). That gives us only two possible referents: the object pointed to by x; or the object pointed to by y.
+
+The problem is that Rust cannot reliably predict at compile time which of these two objects the returned reference will bind. Take this example from the Rust manual:
+```rust
+fn longest(x: &str, y: &str) -> &str {
+    if x.len() > y.len() {
+        x
+    } else {
+        y
+    }
+}
+```
+Imagine at runtime the input strings originate from user input, or a file or are even randomly generated. The compiler cannot know, in advance, whether x or y will be returned. So the only information Rust can use to calculate which object a returned reference binds is the function signature. Clearly, this is not enough.
+
+Let's re-examine the problem circumstance. In the print statement, to which object is 'r' referring?
+```rust
+pub fn main() {
+    let r;
+    let s = "abc"; // Reference to object "abc"
+    {
+        let t = "rst"; // Reference to object "rst"
+        // Remember r must refer to one of the incoming objects: "abc" or "rst"
+        r = foo(s, t);
+
+    } //Danger: "rst" dropped
+
+    // Problem: r could be a dangling reference if it was pointing to dropped object "rst"
+    println!("{}", r);
+}
+```
+As shown above, the compiler cannot know for sure which referent r is using. Let's repeat an important point, Rust can only use the function signature to check the return value. So let's declare a signature and examine the call site:
+```rust,ignore
+// The compiler can only examine the declaration, not the definition.
+fn foo(x: &str, y: &str) -> &str;
+// The call site
+r = foo(s, t);
+```
+It should be apparent that there is nothing in that signature which says which of the two incoming objects the returned reference is binding. It could be x or y. So, from the compiler's perspective either of these implementations are possible:
+```rust,ignore
+// Could be this...
+fn foo(x: &str, y: &str) -> &str {
+    // do something...
+    x
+}
+
+// Or even this...
+fn foo(x: &str, y: &str) -> &str {
+    // do something...
+    y
+}
+```
+But as the `println!("{}", r);` shows, the consequences are dramatic - the first snippet would work but the second implies a dangling pointer.
+
+Given this problem Rust provides a way to signal which of the two referenced objects is also going to be referenced by the return value. The syntax is not super easy at first but notice the three additions to each example below:
+```rust,ignore
+// In the first case we tell compiler return type is ref to the object pointed to by x.
+fn foo<'a>(x: &'a str, y: &str) -> &'a str {
+    // do something...
+    x
+}
+
+// In the other case we instead tell compiler return type is ref to the object pointed to by y.
+fn foo<'b>(x: & str, y: &'b str) -> &'b str {
+    // do something...
+    y
+}
 ```
